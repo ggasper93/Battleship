@@ -398,6 +398,76 @@ class BattleshipClient:
         self.placement_event.set()
         self.my_turn_event.set()
 
+    def _render_state_payload(self, payload: dict):
+        """Renders boards, scores, move result, and updates turn state from a STATE_UPDATE or STATE_RESUME payload."""
+        move_res = (
+            payload.get("move result") or
+            payload.get("move_result") or
+            payload.get("result")
+        )
+
+        offense = payload.get("offense board") or payload.get("offense_board")
+        defense = payload.get("defense board") or payload.get("defense_board")
+
+        # 1. Display Offense Board
+        if offense:
+            print("\n[OFFENSE BOARD] (Your strikes on enemy territory):")
+            if isinstance(offense, str):
+                print(colorize_board_str(offense))
+            elif isinstance(offense, list):
+                print(format_grid(offense, colorize=True))
+
+        # 2. Display Defense Board (the last board update)
+        if defense:
+            print("\n[DEFENSE BOARD] (Your fleet):")
+            if isinstance(defense, str):
+                print(colorize_board_str(defense))
+            elif isinstance(defense, list):
+                print(format_grid(defense, colorize=True))
+
+        # 3. Display Scores if included
+        scores = payload.get("scores")
+        if isinstance(scores, dict) and scores:
+            score_parts = []
+            for pid, s in scores.items():
+                hits = s.get("hits", 0)
+                misses = s.get("misses", 0)
+                ships_left = s.get("ships_remaining", 0)
+                score_parts.append(f"{pid}: {hits} Hits / {misses} Misses / {ships_left} Ships Left")
+            print("\n[SCOREBOARD] " + " | ".join(score_parts))
+
+        # 4. Display Move Result BELOW the last board update for enhanced visibility
+        if move_res:
+            res_upper = move_res.upper()
+            if "HIT" in res_upper or "SUNK" in res_upper:
+                colored_res = f"{COLOR_RED}{COLOR_BOLD}{res_upper}{COLOR_RESET}"
+            elif "MISS" in res_upper:
+                colored_res = f"{COLOR_BLUE}{res_upper}{COLOR_RESET}"
+            else:
+                colored_res = res_upper
+            print(f"\n================ [ MOVE RESULT: {colored_res} ] ================")
+
+        # 5. Determine turn
+        next_turn = (
+            payload.get("next_turn") or
+            payload.get("NextTurn") or
+            payload.get("current_turn") or
+            payload.get("active_player") or
+            payload.get("turn") or
+            payload.get("player_turn")
+        )
+        if next_turn:
+            is_my_turn = (next_turn == self.player_id) or (payload.get("is_your_turn") is True)
+            if is_my_turn:
+                print(f"\n>>> It is YOUR turn ({self.player_id})! Prepare your coordinates. <<<")
+                self.state = ClientState.PLAYER_TURN
+                self.my_turn_event.set()
+            else:
+                turn_label = next_turn
+                print(f"\n[Turn: {turn_label}] Awaiting opponent's strike...")
+                self.state = ClientState.WAITING_FOR_TURN
+                self.my_turn_event.clear()
+
     def _handle_message(self, msg: dict):
         """Finite State Machine transition logic based on protocol message types."""
         msg_type = msg.get("msg_type")
@@ -425,62 +495,20 @@ class BattleshipClient:
             self.placement_event.set()
 
         elif msg_type == "STATE_UPDATE":
-            move_res = (
-                payload.get("move result") or 
-                payload.get("move_result") or 
-                payload.get("result")
-            )
+            self._render_state_payload(payload)
 
-            offense = payload.get("offense board") or payload.get("offense_board")
-            defense = payload.get("defense board") or payload.get("defense_board")
-
-            # 1. Display Offense Board
-            if offense:
-                print("\n[OFFENSE BOARD] (Your strikes on enemy territory):")
-                if isinstance(offense, str):
-                    print(colorize_board_str(offense))
-                elif isinstance(offense, list):
-                    print(format_grid(offense, colorize=True))
-
-            # 2. Display Defense Board (the last board update)
-            if defense:
-                print("\n[DEFENSE BOARD] (Your fleet):")
-                if isinstance(defense, str):
-                    print(colorize_board_str(defense))
-                elif isinstance(defense, list):
-                    print(format_grid(defense, colorize=True))
-
-            # 3. Display Move Result BELOW the last board update for enhanced visibility
-            if move_res:
-                res_upper = move_res.upper()
-                if "HIT" in res_upper or "SUNK" in res_upper:
-                    colored_res = f"{COLOR_RED}{COLOR_BOLD}{res_upper}{COLOR_RESET}"
-                elif "MISS" in res_upper:
-                    colored_res = f"{COLOR_BLUE}{res_upper}{COLOR_RESET}"
-                else:
-                    colored_res = res_upper
-                print(f"\n================ [ MOVE RESULT: {colored_res} ] ================")
-
-            # 4. Determine turn
-            next_turn = (
-                payload.get("next_turn") or 
-                payload.get("NextTurn") or 
-                payload.get("current_turn") or 
-                payload.get("active_player") or 
-                payload.get("turn") or
-                payload.get("player_turn")
-            )
-            if next_turn:
-                is_my_turn = (next_turn == self.player_id) or (payload.get("is_your_turn") is True)
-                if is_my_turn:
-                    print(f"\n>>> It is YOUR turn ({self.player_id})! Prepare your coordinates. <<<")
-                    self.state = ClientState.PLAYER_TURN
-                    self.my_turn_event.set()
-                else:
-                    turn_label = next_turn
-                    print(f"\n[Turn: {turn_label}] Awaiting opponent's strike...")
-                    self.state = ClientState.WAITING_FOR_TURN
-                    self.my_turn_event.clear()
+        elif msg_type == "STATE_RESUME":
+            print("\n" + "=" * 55)
+            print("           SESSION RESUMED - STATE RESTORED            ")
+            print("=" * 55)
+            if "role" in payload:
+                self.player_id = payload["role"]
+                print(f"Resumed as: {self.player_id}")
+            if payload.get("status") == "place_ships":
+                self.state = ClientState.SHIP_PLACEMENT
+                self.placement_event.set()
+            else:
+                self._render_state_payload(payload)
 
         elif msg_type == "ERROR":
             err_code = payload.get("error_code", 400)
@@ -524,8 +552,13 @@ class BattleshipClient:
             os._exit(0)
 
         elif msg_type == "RECONNECT_PROMPT":
-            print("\n[Server Alert] Disconnection detected. Server prompted for reconnect.")
+            alert_msg = payload.get(
+                "message",
+                "Disconnection detected. Holding game state while awaiting reconnection."
+            )
+            print(f"\n[Server Alert] {alert_msg}")
             self.state = ClientState.CONNECTION_INTERRUPTED
+            self.my_turn_event.clear()
 
     def _deploy_fleet(self) -> Optional[List[dict]]:
         """

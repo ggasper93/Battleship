@@ -210,8 +210,9 @@ class BattleshipServer:
     Multi-threaded Battleship server managing TCP connections, synchronization,
     FSM states, player ship placement validation, turn control, and game execution.
     """
-    def __init__(self, port: int):
+    def __init__(self, port: int, reconnect_timeout: float = 60.0):
         self.port = port
+        self.reconnect_timeout = reconnect_timeout
         self.server_socket: Optional[socket.socket] = None
         self.running = False
 
@@ -220,8 +221,11 @@ class BattleshipServer:
 
         # Shared game state resources
         self.state = ServerState.INIT
-        self.clients: Dict[str, dict] = {}  # {player_id: {"sock": socket, "addr": addr, "role": role}}
+        self.pre_interrupt_state: Optional[ServerState] = None
+        self.clients: Dict[str, dict] = {}  # {player_id: {"sock": socket, "addr": addr, "role": role, "alias": alias, "status": "CONNECTED"}}
+        self.disconnected_players: Dict[str, dict] = {}  # {player_id: {"role": role, "alias": alias, "status": "TEMPORARILY_DISCONNECTED", "disconnect_time": float, "timer": Timer}}
         self.boards: Dict[str, PlayerBoard] = {}  # {player_id: PlayerBoard}
+        self.scores: Dict[str, dict] = {}  # {player_id: {"hits": int, "misses": int, "ships_remaining": int}}
         self.placed_players: Set[str] = set()  # Set of player_ids that have submitted valid placements
         self.active_turn: Optional[str] = None
         self.player_order: List[str] = []
@@ -273,12 +277,21 @@ class BattleshipServer:
         finally:
             self.stop()
 
+    def _cancel_all_reconnect_timers(self):
+        """Cancels any active reconnection grace-period timers (must be called under state_lock)."""
+        for info in self.disconnected_players.values():
+            timer = info.get("timer")
+            if timer:
+                timer.cancel()
+        self.disconnected_players.clear()
+
     def stop(self):
         """Performs teardown of all client sockets and the listening socket."""
         if not self.running and self.server_socket is None:
             return
         self.running = False
         with self.state_lock:
+            self._cancel_all_reconnect_timers()
             for pid, client_info in list(self.clients.items()):
                 try:
                     client_info["sock"].shutdown(socket.SHUT_RDWR)
@@ -321,6 +334,7 @@ class BattleshipServer:
         print(f"[+] Incoming connection accepted from {addr[0]}:{addr[1]}")
         framer = MessageFramer()
         assigned_id: Optional[str] = None
+        voluntary_disconnect = False
 
         try:
             while self.running:
@@ -332,14 +346,23 @@ class BattleshipServer:
                 text = data.decode("utf-8")
                 messages = framer.feed(text)
                 for msg in messages:
+                    if msg.get("msg_type") == "DISCONNECT":
+                        voluntary_disconnect = True
                     assigned_id = self._process_client_message(conn, addr, msg, assigned_id)
+                    if voluntary_disconnect:
+                        break
+                if voluntary_disconnect:
+                    break
 
-        except (ConnectionResetError, ConnectionAbortedError):
-            print(f"[-] Connection reset by {addr[0]}:{addr[1]}")
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            print(f"[-] Connection unexpectedly dropped by {addr[0]}:{addr[1]}")
+        except OSError as e:
+            if self.running:
+                print(f"[-] Socket error for {addr[0]}:{addr[1]}: {e}")
         except Exception as e:
             print(f"[Error] Exception in client handler for {addr}: {e}")
         finally:
-            self._handle_client_teardown(conn, assigned_id)
+            self._handle_client_teardown(conn, assigned_id, voluntary=voluntary_disconnect)
 
     def _process_client_message(
         self,
@@ -352,7 +375,7 @@ class BattleshipServer:
         msg_type = msg.get("msg_type")
         client_player_id = msg.get("player_id", "Player")
 
-        if msg_type == "CONNECT":
+        if msg_type in ("CONNECT", "RECONNECT"):
             return self._handle_connect(conn, addr, client_player_id)
 
         elif msg_type == "PLACE_SHIPS":
@@ -377,52 +400,147 @@ class BattleshipServer:
             })
             return current_player_id
 
+    def _find_disconnected_player(self, requested_id: str) -> Optional[str]:
+        """Finds a TEMPORARILY_DISCONNECTED player matching the returning alias or role."""
+        if requested_id in self.disconnected_players:
+            return requested_id
+        for pid, info in self.disconnected_players.items():
+            if info.get("alias") == requested_id:
+                return pid
+        return None
+
+    def _build_resume_payload(self, pid: str, reconnected_pid: str) -> dict:
+        """Builds a STATE_RESUME payload with current board state, scores, and active turn."""
+        board = self.boards.get(pid)
+        offense_str = format_board(board.offense_grid) if board else None
+        defense_str = format_board(board.defense_grid) if board else None
+
+        if self.state == ServerState.SHIP_PLACEMENT and pid not in self.placed_players:
+            status = "place_ships"
+            move_result = f"Player {reconnected_pid} reconnected. Please finish deploying your fleet."
+        elif self.state == ServerState.SHIP_PLACEMENT:
+            status = "waiting_for_placement"
+            move_result = f"Player {reconnected_pid} reconnected. Waiting for fleet deployment to finish."
+        elif self.state == ServerState.CONNECTION_INTERRUPTED:
+            status = "waiting_for_opponent"
+            move_result = f"Reconnected! Waiting for other disconnected player."
+        else:
+            status = "resumed"
+            move_result = f"Player {reconnected_pid} reconnected! Match resumed seamlessly."
+
+        is_turn = (self.state == ServerState.PLAYER_TURN and self.active_turn == pid)
+        payload = {
+            "role": pid,
+            "status": status,
+            "move result": move_result,
+            "scores": {k: dict(v) for k, v in self.scores.items()},
+            "next_turn": self.active_turn if self.state == ServerState.PLAYER_TURN else None,
+            "is_your_turn": is_turn,
+        }
+        if offense_str is not None:
+            payload["offense board"] = offense_str
+        if defense_str is not None:
+            payload["defense board"] = defense_str
+        return payload
+
     def _handle_connect(self, conn: socket.socket, addr: Tuple[str, int], requested_id: str) -> str:
-        """Handles client registration and match initialization."""
+        """Handles client registration, returning-player reconnection, and match initialization."""
         to_notify_lobby = None
         game_start_payloads = []
+        resume_payloads = []
 
         with self.state_lock:
-            if len(self.clients) == 0:
-                assigned_id = "Player_1"
-                self.clients[assigned_id] = {"sock": conn, "addr": addr, "role": assigned_id}
-                self.player_order = [assigned_id]
-                self.state = ServerState.WAITING_FOR_PLAYERS
-                to_notify_lobby = (conn, assigned_id)
-                print(f"[Registration] Registered {assigned_id} from {addr}. Waiting for Player 2.")
+            # 1. Check if this is a returning TEMPORARILY_DISCONNECTED player
+            matched_id = self._find_disconnected_player(requested_id)
+            if matched_id is not None:
+                disc_info = self.disconnected_players.pop(matched_id)
+                timer = disc_info.get("timer")
+                if timer:
+                    timer.cancel()
 
-            elif len(self.clients) == 1:
-                assigned_id = "Player_2"
-                self.clients[assigned_id] = {"sock": conn, "addr": addr, "role": assigned_id}
-                self.player_order.append(assigned_id)
-                self.state = ServerState.SHIP_PLACEMENT
-                print(f"[Registration] Registered {assigned_id} from {addr}. Initiating ship placement phase!")
+                self.clients[matched_id] = {
+                    "sock": conn,
+                    "addr": addr,
+                    "role": matched_id,
+                    "alias": disc_info.get("alias", requested_id),
+                    "status": "CONNECTED"
+                }
 
-                p1_id = self.player_order[0]
-                p2_id = self.player_order[1]
-                p1_sock = self.clients[p1_id]["sock"]
-                p2_sock = self.clients[p2_id]["sock"]
+                # Restore pre-interruption state once no players remain disconnected
+                if len(self.disconnected_players) == 0 and self.pre_interrupt_state is not None:
+                    self.state = self.pre_interrupt_state
+                    self.pre_interrupt_state = None
 
-                # Send GAME_START with instruction to place ships
-                game_start_payloads = [
-                    (p1_sock, "GAME_START", p1_id, {"role": p1_id, "status": "place_ships"}),
-                    (p2_sock, "GAME_START", p2_id, {"role": p2_id, "status": "place_ships"})
-                ]
+                print(f"[Reconnect] {matched_id} (alias='{requested_id}') reconnected from {addr}. State: {self.state}")
+
+                # Send STATE_RESUME to both clients with current boards, scores, and active turn
+                for pid, cinfo in self.clients.items():
+                    resume_payloads.append((
+                        cinfo["sock"],
+                        "STATE_RESUME",
+                        pid,
+                        self._build_resume_payload(pid, matched_id)
+                    ))
+                assigned_id = matched_id
+
             else:
-                assigned_id = f"Observer_{len(self.clients) + 1}"
-                print(f"[Lobby Full] Connection from {addr} rejected: 2-player capacity reached.")
-                self._send_json(conn, "ERROR", assigned_id, {
-                    "error_code": 403,
-                    "error_message": "Game room full. Maximum 2 players permitted."
-                })
-                conn.close()
-                return assigned_id
+                total_active_slots = len(self.clients) + len(self.disconnected_players)
+                if total_active_slots == 0:
+                    assigned_id = "Player_1"
+                    self.clients[assigned_id] = {
+                        "sock": conn,
+                        "addr": addr,
+                        "role": assigned_id,
+                        "alias": requested_id,
+                        "status": "CONNECTED"
+                    }
+                    self.scores[assigned_id] = {"hits": 0, "misses": 0, "ships_remaining": len(FLEET_SPEC)}
+                    self.player_order = [assigned_id]
+                    self.state = ServerState.WAITING_FOR_PLAYERS
+                    to_notify_lobby = (conn, assigned_id)
+                    print(f"[Registration] Registered {assigned_id} (alias='{requested_id}') from {addr}. Waiting for Player 2.")
+
+                elif total_active_slots == 1 and "Player_2" not in self.clients and "Player_2" not in self.disconnected_players:
+                    assigned_id = "Player_2"
+                    self.clients[assigned_id] = {
+                        "sock": conn,
+                        "addr": addr,
+                        "role": assigned_id,
+                        "alias": requested_id,
+                        "status": "CONNECTED"
+                    }
+                    self.scores[assigned_id] = {"hits": 0, "misses": 0, "ships_remaining": len(FLEET_SPEC)}
+                    self.player_order.append(assigned_id)
+                    self.state = ServerState.SHIP_PLACEMENT
+                    print(f"[Registration] Registered {assigned_id} (alias='{requested_id}') from {addr}. Initiating ship placement phase!")
+
+                    p1_id = self.player_order[0]
+                    p2_id = self.player_order[1]
+                    p1_sock = self.clients[p1_id]["sock"]
+                    p2_sock = self.clients[p2_id]["sock"]
+
+                    game_start_payloads = [
+                        (p1_sock, "GAME_START", p1_id, {"role": p1_id, "status": "place_ships"}),
+                        (p2_sock, "GAME_START", p2_id, {"role": p2_id, "status": "place_ships"})
+                    ]
+                else:
+                    assigned_id = f"Observer_{total_active_slots + 1}"
+                    print(f"[Lobby Full] Connection from {addr} rejected: 2-player capacity reached.")
+                    self._send_json(conn, "ERROR", assigned_id, {
+                        "error_code": 403,
+                        "error_message": "Game room full. Maximum 2 players permitted."
+                    })
+                    conn.close()
+                    return assigned_id
 
         # Socket transmissions performed outside state lock
         if to_notify_lobby:
             self._send_json(to_notify_lobby[0], "LOBBY_WAIT", to_notify_lobby[1])
 
         for s, mtype, pid, payload in game_start_payloads:
+            self._send_json(s, mtype, pid, payload)
+
+        for s, mtype, pid, payload in resume_payloads:
             self._send_json(s, mtype, pid, payload)
 
         return assigned_id
@@ -525,11 +643,13 @@ class BattleshipServer:
                             p1_sock = self.clients[p1_id]["sock"]
                             p2_sock = self.clients[p2_id]["sock"]
 
+                            scores_snapshot = {k: dict(v) for k, v in self.scores.items()}
                             battle_start_broadcasts = [
                                 (p1_sock, "STATE_UPDATE", p1_id, {
                                     "move result": "All fleets deployed! Battle commences.",
                                     "offense board": format_board(self.boards[p1_id].offense_grid),
                                     "defense board": format_board(self.boards[p1_id].defense_grid),
+                                    "scores": scores_snapshot,
                                     "next_turn": self.active_turn,
                                     "is_your_turn": (self.active_turn == p1_id)
                                 }),
@@ -537,6 +657,7 @@ class BattleshipServer:
                                     "move result": "All fleets deployed! Battle commences.",
                                     "offense board": format_board(self.boards[p2_id].offense_grid),
                                     "defense board": format_board(self.boards[p2_id].defense_grid),
+                                    "scores": scores_snapshot,
                                     "next_turn": self.active_turn,
                                     "is_your_turn": (self.active_turn == p2_id)
                                 })
@@ -567,7 +688,9 @@ class BattleshipServer:
         error_msg = None
 
         with self.state_lock:
-            if self.state != ServerState.PLAYER_TURN:
+            if self.state == ServerState.CONNECTION_INTERRUPTED:
+                error_msg = "Match paused: Waiting for disconnected opponent to reconnect."
+            elif self.state != ServerState.PLAYER_TURN:
                 error_msg = "Game is not in active play (ships may still be deploying)."
             elif player_id != self.active_turn:
                 error_msg = f"Invalid action: It is not your turn (Current turn: {self.active_turn})."
@@ -593,7 +716,11 @@ class BattleshipServer:
 
                         if shot_result == "hit":
                             attacker_board.offense_grid[r][c] = "X"
+                            if attacker_id in self.scores:
+                                self.scores[attacker_id]["hits"] += 1
                             if sunk_name:
+                                if defender_id in self.scores:
+                                    self.scores[defender_id]["ships_remaining"] = max(0, self.scores[defender_id]["ships_remaining"] - 1)
                                 move_result_str = f"HIT! You sank the enemy's {sunk_name} ({hit_letter}) at {coord_str}!"
                                 opp_result_str = f"ENEMY HIT! Your {sunk_name} ({hit_letter}) was SUNK at {coord_str}!"
                             else:
@@ -601,8 +728,12 @@ class BattleshipServer:
                                 opp_result_str = f"ENEMY HIT on your fleet ({hit_letter}) at {coord_str}!"
                         else:
                             attacker_board.offense_grid[r][c] = "M"
+                            if attacker_id in self.scores:
+                                self.scores[attacker_id]["misses"] += 1
                             move_result_str = f"MISS at {coord_str}."
                             opp_result_str = f"Enemy shot at {coord_str} was a MISS."
+
+                        scores_snapshot = {k: dict(v) for k, v in self.scores.items()}
 
                         if defender_board.all_ships_sunk():
                             self.state = ServerState.GAME_OVER
@@ -617,12 +748,14 @@ class BattleshipServer:
                                     "move result": move_result_str,
                                     "offense board": format_board(attacker_board.offense_grid),
                                     "defense board": format_board(attacker_board.defense_grid),
+                                    "scores": scores_snapshot,
                                     "next_turn": None
                                 }),
                                 (defender_sock, "STATE_UPDATE", defender_id, {
                                     "move result": opp_result_str,
                                     "offense board": format_board(defender_board.offense_grid),
                                     "defense board": format_board(defender_board.defense_grid),
+                                    "scores": scores_snapshot,
                                     "next_turn": None
                                 }),
                                 (attacker_sock, "GAME_OVER", attacker_id, {"winner": winner}),
@@ -640,6 +773,7 @@ class BattleshipServer:
                                     "move result": move_result_str,
                                     "offense board": format_board(attacker_board.offense_grid),
                                     "defense board": format_board(attacker_board.defense_grid),
+                                    "scores": scores_snapshot,
                                     "next_turn": self.active_turn,
                                     "is_your_turn": False
                                 }),
@@ -647,6 +781,7 @@ class BattleshipServer:
                                     "move result": opp_result_str,
                                     "offense board": format_board(defender_board.offense_grid),
                                     "defense board": format_board(defender_board.defense_grid),
+                                    "scores": scores_snapshot,
                                     "next_turn": self.active_turn,
                                     "is_your_turn": True
                                 })
@@ -662,9 +797,52 @@ class BattleshipServer:
         for s, mtype, pid, payload in broadcast_items:
             self._send_json(s, mtype, pid, payload)
 
-    def _handle_client_teardown(self, conn: socket.socket, player_id: Optional[str]):
-        """Cleans up disconnected client resources and handles forfeiture if in progress."""
+    def _reset_room(self):
+        """Resets all match state back to WAITING_FOR_PLAYERS (must be called under state_lock)."""
+        self._cancel_all_reconnect_timers()
+        self.state = ServerState.CLEANUP
+        self.pre_interrupt_state = None
+        self.boards.clear()
+        self.scores.clear()
+        self.placed_players.clear()
+        self.player_order.clear()
+        self.active_turn = None
+        self.state = ServerState.WAITING_FOR_PLAYERS
+        print("[Cleanup] Game reset. Server waiting for new players.")
+
+    def _on_reconnect_timeout(self, player_id: str):
+        """Callback triggered when a disconnected player's grace period expires."""
         remaining_client = None
+
+        with self.state_lock:
+            if player_id not in self.disconnected_players:
+                return
+
+            self.disconnected_players.pop(player_id, None)
+            print(f"[Timeout] {player_id} failed to reconnect within {int(self.reconnect_timeout)}s. Forfeiting match.")
+
+            if self.clients:
+                rem_id = next(iter(self.clients.keys()))
+                remaining_client = (self.clients[rem_id]["sock"], rem_id)
+
+            self._reset_room()
+
+        if remaining_client:
+            self._send_json(remaining_client[0], "GAME_OVER", remaining_client[1], {
+                "winner": remaining_client[1],
+                "reason": f"Opponent ({player_id}) failed to reconnect within {int(self.reconnect_timeout)}s. Victory by forfeit."
+            })
+
+    def _handle_client_teardown(self, conn: socket.socket, player_id: Optional[str], voluntary: bool = False):
+        """
+        Cleans up disconnected client resources.
+        - Voluntary DISCONNECT or lobby teardown: immediate forfeit / cleanup.
+        - Abrupt mid-game disconnect: marks player TEMPORARILY_DISCONNECTED, preserves
+          game state (boards, scores, active turn) for reconnect_timeout seconds,
+          and notifies the remaining opponent with RECONNECT_PROMPT.
+        """
+        remaining_client = None
+        reconnect_prompt_target = None
 
         with self.state_lock:
             try:
@@ -672,25 +850,77 @@ class BattleshipServer:
             except Exception:
                 pass
 
-            if player_id and player_id in self.clients:
-                del self.clients[player_id]
-                print(f"[*] Removed {player_id} from active client registry.")
+            if not player_id or player_id not in self.clients:
+                return
 
-            if self.state in (ServerState.PLAYER_TURN, ServerState.GAME_START, ServerState.SHIP_PLACEMENT, ServerState.EVALUATE_MOVE):
-                self.state = ServerState.GAME_OVER
-                if self.clients:
-                    rem_id = next(iter(self.clients.keys()))
-                    remaining_client = (self.clients[rem_id]["sock"], rem_id)
-                print(f"[Forfeit] Player {player_id} disconnected during game.")
+            # Ensure we don't tear down a newer socket if the player already reconnected
+            if self.clients[player_id].get("sock") is not conn:
+                return
 
-            if len(self.clients) == 0 or self.state == ServerState.GAME_OVER:
-                self.state = ServerState.CLEANUP
-                self.boards.clear()
-                self.placed_players.clear()
-                self.player_order.clear()
-                self.active_turn = None
-                self.state = ServerState.WAITING_FOR_PLAYERS
-                print("[Cleanup] Game reset. Server waiting for new players.")
+            client_info = self.clients.pop(player_id)
+            alias = client_info.get("alias", player_id)
+            print(f"[*] Removed {player_id} (alias='{alias}') from active client registry.")
+
+            active_match_states = (
+                ServerState.PLAYER_TURN,
+                ServerState.GAME_START,
+                ServerState.SHIP_PLACEMENT,
+                ServerState.EVALUATE_MOVE,
+                ServerState.CONNECTION_INTERRUPTED,
+            )
+
+            if self.state in active_match_states:
+                if voluntary:
+                    # Voluntary disconnect -> immediate forfeit
+                    self.state = ServerState.GAME_OVER
+                    if self.clients:
+                        rem_id = next(iter(self.clients.keys()))
+                        remaining_client = (self.clients[rem_id]["sock"], rem_id)
+                    print(f"[Forfeit] Player {player_id} voluntarily disconnected during game.")
+                    self._reset_room()
+                else:
+                    # Abrupt disconnect -> preserve state and start grace-period timer
+                    if self.state != ServerState.CONNECTION_INTERRUPTED:
+                        self.pre_interrupt_state = self.state
+                    self.state = ServerState.CONNECTION_INTERRUPTED
+
+                    timer = threading.Timer(
+                        self.reconnect_timeout,
+                        self._on_reconnect_timeout,
+                        args=(player_id,)
+                    )
+                    timer.daemon = True
+                    timer.start()
+
+                    self.disconnected_players[player_id] = {
+                        "role": player_id,
+                        "alias": alias,
+                        "status": "TEMPORARILY_DISCONNECTED",
+                        "disconnect_time": time.time(),
+                        "timer": timer,
+                    }
+                    print(
+                        f"[Interrupted] {player_id} marked TEMPORARILY_DISCONNECTED. "
+                        f"Holding game state for {int(self.reconnect_timeout)}s..."
+                    )
+
+                    if self.clients:
+                        rem_id = next(iter(self.clients.keys()))
+                        reconnect_prompt_target = (self.clients[rem_id]["sock"], rem_id)
+            else:
+                # Waiting in lobby or already GAME_OVER
+                if len(self.clients) == 0 and len(self.disconnected_players) == 0:
+                    self._reset_room()
+
+        if reconnect_prompt_target:
+            self._send_json(reconnect_prompt_target[0], "RECONNECT_PROMPT", reconnect_prompt_target[1], {
+                "disconnected_player": player_id,
+                "grace_seconds": int(self.reconnect_timeout),
+                "message": (
+                    f"Opponent ({player_id}) unexpectedly disconnected. "
+                    f"Game state preserved for {int(self.reconnect_timeout)}s while awaiting reconnection."
+                ),
+            })
 
         if remaining_client:
             self._send_json(remaining_client[0], "GAME_OVER", remaining_client[1], {
@@ -704,6 +934,8 @@ def parse_arguments() -> argparse.Namespace:
     Parses command-line arguments using argparse.
     Requires:
       -p / --port: Server port to listen on (binds to 0.0.0.0)
+    Optional:
+      --reconnect-timeout: Grace period in seconds before forfeit (default: 60)
     """
     parser = argparse.ArgumentParser(
         prog="server.py",
@@ -718,6 +950,14 @@ def parse_arguments() -> argparse.Namespace:
         metavar="PORT",
         help="Port number to listen on (required; binds to 0.0.0.0)"
     )
+    parser.add_argument(
+        "--reconnect-timeout",
+        dest="reconnect_timeout",
+        default=60.0,
+        type=float,
+        metavar="SECONDS",
+        help="Grace period in seconds to hold game state on abrupt disconnect (default: 60)"
+    )
     return parser.parse_args()
 
 
@@ -728,7 +968,7 @@ def main():
         print(f"Error: Invalid port number {args.port}. Port must be between 1 and 65535.")
         sys.exit(1)
 
-    server = BattleshipServer(port=args.port)
+    server = BattleshipServer(port=args.port, reconnect_timeout=args.reconnect_timeout)
 
     def signal_handler(sig, frame):
         print("\n[*] Server shutdown initiated by operator (Ctrl+C).")

@@ -42,3 +42,9 @@ Ai Prompt Adjustments:
 Lets give players the option to have the ships be randomly placed or place it themselves.
 
 I'd also like the move result to be displayed below the last board update so it is easier to understand what happened. I'd also like to add colors to the board, specifically hits I want to be Red
+
+Sprint 5 prompt:
+Please implement the reconnect architecture for the Battleship game. Make sure you are sticking with the ruleset as follows:
+State Preservation: When a client socket drops (ConnectionResetError or BrokenPipeError), the server MUST NOT crash or immediately delete the game room. It marks the player as TEMPORARILY_DISCONNECTED and holds the game state (board grid, scores, active turn) for a grace period (e.g. 60 seconds).
+Re-connection Handshake: When the player re-runs client.py using their player alias/ID, the server recognizes the returning player, attaches the new socket to their active session, and sends a STATE_RESUME payload.
+Resumption: Both clients receive the current board state, scores, and active turn, allowing the match to proceed seamlessly without state loss.
