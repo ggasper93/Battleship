@@ -471,7 +471,11 @@ class BattleshipServer:
                     self.state = self.pre_interrupt_state
                     self.pre_interrupt_state = None
 
-                print(f"[Reconnect] {matched_id} (alias='{requested_id}') reconnected from {addr}. State: {self.state}")
+                print(
+                    f"\n[RECONNECT ACKNOWLEDGED] {matched_id} (alias='{requested_id}') reconnected from {addr}. "
+                    f"Resuming match (State: {self.state})...",
+                    flush=True,
+                )
 
                 # Send STATE_RESUME to both clients with current boards, scores, and active turn
                 for pid, cinfo in self.clients.items():
@@ -819,7 +823,11 @@ class BattleshipServer:
                 return
 
             self.disconnected_players.pop(player_id, None)
-            print(f"[Timeout] {player_id} failed to reconnect within {int(self.reconnect_timeout)}s. Forfeiting match.")
+            print(
+                f"\n[RECONNECT TIMEOUT] {player_id} failed to reconnect within "
+                f"{int(self.reconnect_timeout)}s. Forfeiting match.",
+                flush=True,
+            )
 
             if self.clients:
                 rem_id = next(iter(self.clients.keys()))
@@ -900,8 +908,10 @@ class BattleshipServer:
                         "timer": timer,
                     }
                     print(
-                        f"[Interrupted] {player_id} marked TEMPORARILY_DISCONNECTED. "
-                        f"Holding game state for {int(self.reconnect_timeout)}s..."
+                        f"\n[DISCONNECT DETECTED] {player_id} (alias='{alias}') unexpectedly disconnected.\n"
+                        f"[WAITING FOR RECONNECT] {player_id} marked TEMPORARILY_DISCONNECTED. "
+                        f"Holding game state for {int(self.reconnect_timeout)}s...",
+                        flush=True,
                     )
 
                     if self.clients:

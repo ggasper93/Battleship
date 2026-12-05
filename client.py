@@ -378,19 +378,31 @@ class BattleshipClient:
                 data = self.sock.recv(4096)
                 if not data:
                     if self.running:
-                        print("\n[Server Teardown] Server closed the connection.")
+                        print(
+                            "\n[DISCONNECTED] Lost connection to server (EOF). "
+                            f"Re-run client.py with '-u {self.player_id}' within 60s to reconnect.",
+                            flush=True,
+                        )
                     break
                 text = data.decode("utf-8")
                 messages = self._framer.feed(text)
                 for msg in messages:
                     self._handle_message(msg)
-            except (ConnectionResetError, ConnectionAbortedError):
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
                 if self.running:
-                    print("\n[Server Teardown] Connection lost or reset by server.")
+                    print(
+                        "\n[DISCONNECTED] Connection dropped or reset by network/server. "
+                        f"Re-run client.py with '-u {self.player_id}' within 60s to reconnect.",
+                        flush=True,
+                    )
                 break
             except OSError as e:
                 if self.running:
-                    print(f"\n[Socket Error] Error receiving data: {e}")
+                    print(
+                        f"\n[DISCONNECTED] Socket error ({e}). "
+                        f"Re-run client.py with '-u {self.player_id}' within 60s to reconnect.",
+                        flush=True,
+                    )
                 break
 
         self.state = ClientState.DISCONNECTED
@@ -552,11 +564,17 @@ class BattleshipClient:
             os._exit(0)
 
         elif msg_type == "RECONNECT_PROMPT":
+            grace = payload.get("grace_seconds", 60)
+            disc_player = payload.get("disconnected_player", "Opponent")
             alert_msg = payload.get(
                 "message",
-                "Disconnection detected. Holding game state while awaiting reconnection."
+                f"Opponent ({disc_player}) disconnected. Holding game state for {grace}s while awaiting reconnection."
             )
-            print(f"\n[Server Alert] {alert_msg}")
+            print("\n" + "=" * 55, flush=True)
+            print(f"  {COLOR_YELLOW}{COLOR_BOLD}[DISCONNECTION DETECTED - WAITING FOR RECONNECT]{COLOR_RESET}", flush=True)
+            print(f"  {alert_msg}", flush=True)
+            print(f"  Waiting for {disc_player} to reconnect (up to {grace}s)...", flush=True)
+            print("=" * 55 + "\n", flush=True)
             self.state = ClientState.CONNECTION_INTERRUPTED
             self.my_turn_event.clear()
 
