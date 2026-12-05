@@ -489,34 +489,44 @@ class BattleshipServer:
 
             else:
                 total_active_slots = len(self.clients) + len(self.disconnected_players)
+                clean_req = (requested_id or "").strip()
+                existing_ids = set(self.clients.keys()) | set(self.disconnected_players.keys())
+
                 if total_active_slots == 0:
-                    assigned_id = "Player_1"
+                    assigned_id = clean_req if (clean_req and clean_req != "Player") else "Player_1"
                     self.clients[assigned_id] = {
                         "sock": conn,
                         "addr": addr,
                         "role": assigned_id,
-                        "alias": requested_id,
+                        "alias": clean_req or assigned_id,
                         "status": "CONNECTED"
                     }
                     self.scores[assigned_id] = {"hits": 0, "misses": 0, "ships_remaining": len(FLEET_SPEC)}
                     self.player_order = [assigned_id]
                     self.state = ServerState.WAITING_FOR_PLAYERS
                     to_notify_lobby = (conn, assigned_id)
-                    print(f"[Registration] Registered {assigned_id} (alias='{requested_id}') from {addr}. Waiting for Player 2.")
+                    print(f"[Registration] Registered '{assigned_id}' from {addr}. Waiting for Player 2.")
 
-                elif total_active_slots == 1 and "Player_2" not in self.clients and "Player_2" not in self.disconnected_players:
-                    assigned_id = "Player_2"
+                elif total_active_slots == 1:
+                    if clean_req and clean_req != "Player" and clean_req not in existing_ids:
+                        assigned_id = clean_req
+                    elif clean_req and clean_req != "Player" and clean_req in existing_ids:
+                        assigned_id = f"{clean_req}_2"
+                    elif "Player_2" not in existing_ids:
+                        assigned_id = "Player_2"
+                    else:
+                        assigned_id = "Player_1"
                     self.clients[assigned_id] = {
                         "sock": conn,
                         "addr": addr,
                         "role": assigned_id,
-                        "alias": requested_id,
+                        "alias": clean_req or assigned_id,
                         "status": "CONNECTED"
                     }
                     self.scores[assigned_id] = {"hits": 0, "misses": 0, "ships_remaining": len(FLEET_SPEC)}
                     self.player_order.append(assigned_id)
                     self.state = ServerState.SHIP_PLACEMENT
-                    print(f"[Registration] Registered {assigned_id} (alias='{requested_id}') from {addr}. Initiating ship placement phase!")
+                    print(f"[Registration] Registered '{assigned_id}' from {addr}. Initiating ship placement phase!")
 
                     p1_id = self.player_order[0]
                     p2_id = self.player_order[1]
