@@ -48,3 +48,5 @@ Please implement the reconnect architecture for the Battleship game. Make sure y
 State Preservation: When a client socket drops (ConnectionResetError or BrokenPipeError), the server MUST NOT crash or immediately delete the game room. It marks the player as TEMPORARILY_DISCONNECTED and holds the game state (board grid, scores, active turn) for a grace period (e.g. 60 seconds).
 Re-connection Handshake: When the player re-runs client.py using their player alias/ID, the server recognizes the returning player, attaches the new socket to their active session, and sends a STATE_RESUME payload.
 Resumption: Both clients receive the current board state, scores, and active turn, allowing the match to proceed seamlessly without state loss.
+
+Please generate a suitable readme file for the project.
